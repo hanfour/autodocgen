@@ -16,87 +16,92 @@ function isAuthenticated() {
 ```
 Checks if the user is authenticated.
 
-#### `isOwner(resource)`
+#### `isCreator(data)`
 ```javascript
-function isOwner(resource) {
-  return request.auth.uid == resource.data.created_by;
+function isCreator(data) {
+  return data.get('created_by', null) == request.auth.uid;
 }
 ```
-Checks if the current user is the owner (creator) of the resource.
+Checks if the current user created the document. `get()` with a default keeps
+documents that have no `created_by` field from raising an error.
 
-#### `hasAccess(resource, requiredRole)`
+#### `sharedRole(data)`
 ```javascript
-function hasAccess(resource, requiredRole) {
-  let userRole = resource.data.shared_with[request.auth.uid];
-  return isOwner(resource) ||
-         (userRole != null &&
-          (requiredRole == 'viewer' ||
-           (requiredRole == 'member' && userRole in ['member', 'owner']) ||
-           (requiredRole == 'owner' && userRole == 'owner')));
+function sharedRole(data) {
+  return data.get('shared_with', {}).get(request.auth.uid, null);
 }
 ```
-Checks if the user has the required access level:
+Returns the current user's role in the document's `shared_with` map, or `null`.
+A removed share is stored as `null`, so it no longer matches any role.
+
+#### `canView(data)` / `canEdit(data)` / `canManage(data)`
+```javascript
+function canView(data) {
+  return isCreator(data) || sharedRole(data) in ['viewer', 'member', 'owner'];
+}
+function canEdit(data) {
+  return isCreator(data) || sharedRole(data) in ['member', 'owner'];
+}
+function canManage(data) {
+  return isCreator(data) || sharedRole(data) == 'owner';
+}
+```
 - **viewer**: Can only read
 - **member**: Can read and update
-- **owner**: Full control (read, update, delete)
+- **owner**: Full control (read, update, change sharing, delete)
 
 ### Collection Rules
 
 #### Projects Collection
 ```javascript
 match /projects/{projectId} {
-  allow read: if isAuthenticated() && hasAccess(resource, 'viewer');
-  allow create: if isAuthenticated();
-  allow update: if isAuthenticated() && hasAccess(resource, 'member');
-  allow delete: if isAuthenticated() && hasAccess(resource, 'owner');
+  allow read: if isAuthenticated() && canView(resource.data);
+  allow create: if isAuthenticated()
+    && request.resource.data.created_by == request.auth.uid;
+  allow update: if isAuthenticated()
+    && canEdit(resource.data)
+    && request.resource.data.get('created_by', null) == resource.data.get('created_by', null)
+    && (canManage(resource.data)
+        || request.resource.data.get('shared_with', {}) == resource.data.get('shared_with', {}));
+  allow delete: if isAuthenticated() && canManage(resource.data);
 }
 ```
-- **Read**: Authenticated users with at least viewer access
-- **Create**: Any authenticated user
-- **Update**: Authenticated users with member or owner access
-- **Delete**: Only owners
+- **Read**: The creator and users in `shared_with` (viewer, member or owner)
+- **Create**: Any authenticated user, with `created_by` set to their own UID
+- **Update**: The creator, members and owners. Only the creator or an owner can
+  change `shared_with`, and `created_by` can never change
+- **Delete**: The creator or an owner
 
-#### Templates Collection
+Security rules are not filters, so a list query must be limited the same way or
+it is rejected as a whole. The project list runs these two queries and merges
+the results:
+
+```javascript
+where('created_by', '==', uid)
+where(`shared_with.${uid}`, 'in', ['viewer', 'member', 'owner'])
+```
+
+A project whose `created_by` is not a real user (for example the seed data,
+which uses `'system'`) is visible to nobody. Run
+`scripts/assign_project_owner.py` to hand such projects to a real account
+before deploying these rules.
+
+#### Templates, Companies and Contacts Collections
 ```javascript
 match /templates/{templateId} {
-  allow read: if isAuthenticated() && resource.data.is_active == true;
-  allow create: if isAuthenticated();
-  allow update: if isAuthenticated() && hasAccess(resource, 'member');
-  allow delete: if isAuthenticated() && hasAccess(resource, 'owner');
-}
-```
-- **Read**: Authenticated users can only read active templates
-- **Create**: Any authenticated user
-- **Update**: Users with member or owner access
-- **Delete**: Only owners
-
-#### Companies Collection
-```javascript
-match /companies/{companyId} {
   allow read: if isAuthenticated();
   allow create: if isAuthenticated();
-  allow update: if isAuthenticated() && hasAccess(resource, 'member');
-  allow delete: if isAuthenticated() && hasAccess(resource, 'owner');
+  allow update: if isAuthenticated();
+  allow delete: if isAuthenticated();
 }
 ```
-- **Read**: All authenticated users
-- **Create**: All authenticated users
-- **Update**: Users with member or owner access
-- **Delete**: Only owners
+`companies` and `contacts` use the same rule.
 
-#### Contacts Collection
-```javascript
-match /contacts/{contactId} {
-  allow read: if isAuthenticated();
-  allow create: if isAuthenticated();
-  allow update: if isAuthenticated() && hasAccess(resource, 'member');
-  allow delete: if isAuthenticated() && hasAccess(resource, 'owner');
-}
-```
-- **Read**: All authenticated users
-- **Create**: All authenticated users
-- **Update**: Users with member or owner access
-- **Delete**: Only owners
+- **Read / Create / Update / Delete**: Any authenticated user
+
+These documents have no owner field, so they are still shared between all
+signed-in users. Because sign-up is open, treat them as readable and writable
+by anyone who registers until an owner or organisation field is added.
 
 #### Users Collection
 ```javascript
@@ -111,12 +116,14 @@ match /users/{userId} {
 #### Activities Collection
 ```javascript
 match /activities/{activityId} {
-  allow read: if isAuthenticated();
-  allow create: if isAuthenticated();
+  allow read: if isAuthenticated()
+    && resource.data.get('user_id', null) == request.auth.uid;
+  allow create: if isAuthenticated()
+    && request.resource.data.user_id == request.auth.uid;
 }
 ```
-- **Read**: All authenticated users
-- **Create**: All authenticated users
+- **Read**: Users can only read their own entries
+- **Create**: Users can only create entries with their own `user_id`
 - **Update/Delete**: Not allowed (activities are immutable logs)
 
 ## Storage Security Rules

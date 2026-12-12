@@ -7,12 +7,46 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    // Projects - Authenticated users can access
+    // True when the signed-in user created the document.
+    // get() with a default keeps documents without the field from erroring.
+    function isCreator(data) {
+      return data.get('created_by', null) == request.auth.uid;
+    }
+
+    // The signed-in user's role in the document's shared_with map, or null.
+    // A removed share is stored as null, so it no longer matches any role.
+    function sharedRole(data) {
+      return data.get('shared_with', {}).get(request.auth.uid, null);
+    }
+
+    function canView(data) {
+      return isCreator(data) || sharedRole(data) in ['viewer', 'member', 'owner'];
+    }
+
+    function canEdit(data) {
+      return isCreator(data) || sharedRole(data) in ['member', 'owner'];
+    }
+
+    function canManage(data) {
+      return isCreator(data) || sharedRole(data) == 'owner';
+    }
+
+    // Projects - only the creator and the people it is shared with.
+    // List queries must be limited the same way (see ProjectList.tsx):
+    //   where('created_by', '==', uid)
+    //   where('shared_with.<uid>', 'in', ['viewer', 'member', 'owner'])
     match /projects/{projectId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated();
-      allow update: if isAuthenticated();
-      allow delete: if isAuthenticated();
+      allow read: if isAuthenticated() && canView(resource.data);
+      allow create: if isAuthenticated()
+        && request.resource.data.created_by == request.auth.uid;
+      // Members can edit the project, but only the creator or an 'owner'
+      // can change who it is shared with. created_by can never change.
+      allow update: if isAuthenticated()
+        && canEdit(resource.data)
+        && request.resource.data.get('created_by', null) == resource.data.get('created_by', null)
+        && (canManage(resource.data)
+            || request.resource.data.get('shared_with', {}) == resource.data.get('shared_with', {}));
+      allow delete: if isAuthenticated() && canManage(resource.data);
     }
 
     // Templates - Authenticated users can access
@@ -45,10 +79,12 @@ service cloud.firestore {
       allow write: if isAuthenticated() && request.auth.uid == userId;
     }
 
-    // Activities
+    // Activities - users can only read and write their own entries
     match /activities/{activityId} {
-      allow read: if isAuthenticated();
-      allow create: if isAuthenticated();
+      allow read: if isAuthenticated()
+        && resource.data.get('user_id', null) == request.auth.uid;
+      allow create: if isAuthenticated()
+        && request.resource.data.user_id == request.auth.uid;
     }
   }
 }
