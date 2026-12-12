@@ -101,7 +101,15 @@ jobs:
       - name: Check for secrets
         run: |
           echo "Checking for potential secrets..."
-          if grep -r "serviceAccountKey" . --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=venv --exclude="*.md" --exclude=".gitignore"; then
-            echo "Warning: Found potential secrets in code"
-            exit 1
+          found=0
+          # Service account key files must never be committed
+          if git ls-files | grep -Ei '(serviceAccountKey[^/]*\.json|-firebase-adminsdk-[^/]*\.json)$'; then
+            echo "Warning: Found a service account key file in the repository"
+            found=1
           fi
+          # Key material inside any tracked file (file names only, so nothing sensitive reaches the log)
+          if git grep -lIE -e '-----BEGIN [A-Z ]*PRIVATE KEY-----' -e '"type"[[:space:]]*:[[:space:]]*"service_account"' -- . ':!.github/workflows'; then
+            echo "Warning: Found potential secrets in code"
+            found=1
+          fi
+          exit $found
