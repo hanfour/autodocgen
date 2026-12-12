@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { Plus, Filter, Search, Calendar, DollarSign } from 'lucide-react';
 import { getDocuments, buildQuery } from '../../firebase/firestore';
+import { useAuth } from '../../contexts/AuthContext';
 
 interface Project {
   id: string;
@@ -20,6 +21,7 @@ type ProjectStatus = 'all' | 'draft' | 'in_progress' | 'paused' | 'pending_invoi
 
 const ProjectList: React.FC = () => {
   const navigate = useNavigate();
+  const { user } = useAuth();
   const [projects, setProjects] = useState<Project[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -33,27 +35,56 @@ const ProjectList: React.FC = () => {
   // Load projects
   useEffect(() => {
     loadProjects();
-  }, [statusFilter, sortBy, sortOrder]);
+  }, [statusFilter, sortBy, sortOrder, user?.uid]);
 
   const loadProjects = async () => {
+    if (!user) {
+      setProjects([]);
+      setLoading(false);
+      return;
+    }
+
     try {
       setLoading(true);
       setError('');
 
-      // Build query constraints
-      const constraints = [];
+      // Firestore rules only allow reading projects the user created or
+      // that are shared with them, so each query has to be limited the same
+      // way. A query for the whole collection is rejected.
+      const [ownedProjects, sharedProjects] = await Promise.all([
+        getDocuments<Project>('projects', [
+          buildQuery.where('created_by', '==', user.uid),
+        ]),
+        getDocuments<Project>('projects', [
+          buildQuery.where(`shared_with.${user.uid}`, 'in', ['viewer', 'member', 'owner']),
+        ]),
+      ]);
 
-      // Status filter
+      // Merge both results; a project can only match one of them, but
+      // de-duplicate by id to be safe.
+      const projectsById = new Map<string, Project>();
+      [...ownedProjects, ...sharedProjects].forEach((project) => {
+        projectsById.set(project.id, project);
+      });
+      let projectsData = Array.from(projectsById.values());
+
+      // Status filter and sorting run in the browser, so no composite
+      // index is needed for every combination of filter and sort field.
       if (statusFilter !== 'all') {
-        constraints.push(buildQuery.where('status', '==', statusFilter));
+        projectsData = projectsData.filter((project) => project.status === statusFilter);
       }
 
-      // Sort
       const sortField = sortBy === 'name' ? 'project_name' : sortBy === 'price' ? 'price' : 'date';
-      constraints.push(buildQuery.orderBy(sortField, sortOrder));
+      const direction = sortOrder === 'asc' ? 1 : -1;
+      projectsData.sort((a, b) => {
+        const left = a[sortField];
+        const right = b[sortField];
+        if (typeof left === 'number' && typeof right === 'number') {
+          return (left - right) * direction;
+        }
+        return String(left ?? '').localeCompare(String(right ?? '')) * direction;
+      });
 
-      // Fetch projects
-      const projectsData = await getDocuments<Project>('projects', constraints);
       setProjects(projectsData);
 
     } catch (err: any) {
